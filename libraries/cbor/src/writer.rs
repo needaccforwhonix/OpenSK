@@ -147,7 +147,7 @@ mod test {
                 vec![0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
             ),
             (
-                core::i64::MAX,
+                i64::MAX,
                 vec![0x1B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             ),
         ];
@@ -172,7 +172,7 @@ mod test {
                 vec![0x3B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
             ),
             (
-                core::i64::MIN,
+                i64::MIN,
                 vec![0x3B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             ),
         ];
@@ -235,13 +235,13 @@ mod test {
             0 => "a",
             23 => "b",
             24 => "c",
-            core::u8::MAX as i64 => "d",
+            u8::MAX as i64 => "d",
             256 => "e",
-            core::u16::MAX as i64 => "f",
+            u16::MAX as i64 => "f",
             65536 => "g",
-            core::u32::MAX as i64 => "h",
+            u32::MAX as i64 => "h",
             4294967296_i64 => "i",
-            core::i64::MAX => "j",
+            i64::MAX => "j",
             -1 => "k",
             -24 => "l",
             -25 => "m",
@@ -250,7 +250,7 @@ mod test {
             -65537 => "p",
             -4294967296_i64 => "q",
             -4294967297_i64 => "r",
-            core::i64::MIN => "s",
+            i64::MIN => "s",
             b"a" => 2,
             b"bar" => 3,
             b"foo" => 4,
@@ -401,6 +401,21 @@ mod test {
     }
 
     #[test]
+    fn test_write_tagged_nesting_limit() {
+        let mut encoded = Vec::new();
+        assert_eq!(
+            write_nested(cbor_tagged!(0, cbor_int!(0)), &mut encoded, Some(0)),
+            Err(EncoderError::TooMuchNesting)
+        );
+        let mut encoded = Vec::new();
+        assert_eq!(
+            write_nested(cbor_tagged!(0, cbor_int!(0)), &mut encoded, Some(1)),
+            Ok(())
+        );
+        assert_eq!(encoded, vec![0xc0, 0x00]);
+    }
+
+    #[test]
     fn test_write_simple() {
         let cases = vec![
             (cbor_false!(), vec![0xF4]),
@@ -506,5 +521,35 @@ mod test {
         assert!(writer.encode_cbor(cbor_map.clone(), None).is_ok());
         writer = Writer::new(&mut buf);
         assert!(writer.encode_cbor(cbor_map, Some(4)).is_err());
+    }
+
+    #[test]
+    fn test_write_default_nesting_boundary() {
+        let mut encoded = Vec::new();
+        let mut value = cbor_int!(0);
+        for _ in 0..127 {
+            value = cbor_array![value];
+        }
+        assert_eq!(write(value.clone(), &mut encoded), Ok(()));
+        let mut bytes = vec![0x81; 127]; // 127 nested one-element arrays
+        bytes.push(0x00); // 0
+        assert_eq!(encoded, bytes);
+        assert_eq!(
+            write(cbor_array![value], &mut encoded),
+            Err(EncoderError::TooMuchNesting)
+        );
+    }
+
+    #[test]
+    fn test_write_nested_unlimited() {
+        let mut value = cbor_int!(0);
+        for _ in 0..128 {
+            value = cbor_array![value];
+        }
+        let mut bytes = vec![0x81; 128]; // 128 nested one-element arrays
+        bytes.push(0x00); // 0
+        let mut encoded = Vec::new();
+        assert_eq!(write_nested(value, &mut encoded, None), Ok(()));
+        assert_eq!(encoded, bytes);
     }
 }

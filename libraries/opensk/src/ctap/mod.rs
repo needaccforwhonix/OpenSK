@@ -39,7 +39,7 @@ mod u2f_up;
 pub mod vendor_hid;
 
 pub use self::client_pin::PIN_AUTH_LENGTH;
-use self::client_pin::{ClientPin, PinPermission};
+use self::client_pin::{ClientPin, PinPermission, check_pin_uv_auth_protocol};
 use self::command::{
     AuthenticatorGetAssertionParameters, AuthenticatorMakeCredentialParameters, Command,
 };
@@ -76,7 +76,7 @@ use crate::api::customization::Customization;
 #[cfg(feature = "fingerprint")]
 use crate::api::fingerprint::Fingerprint;
 use crate::api::key_store::{CredentialSource, KeyStore, MAX_CREDENTIAL_ID_SIZE};
-use crate::api::persist::{Attestation, AttestationId, Persist};
+use crate::api::persist::{Attestation, AttestationId, MAX_LARGE_BLOB_ARRAY_SIZE, Persist};
 use crate::api::private_key::PrivateKey;
 use crate::api::rng::Rng;
 use crate::api::user_presence::{UserPresence, UserPresenceError};
@@ -87,7 +87,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use byteorder::{BigEndian, ByteOrder};
 use core::convert::TryFrom;
-use rand_core::RngCore;
+use rand_core::Rng as _;
 use sk_cbor as cbor;
 use sk_cbor::cbor_map_options;
 
@@ -195,6 +195,16 @@ pub fn cbor_write(value: cbor::Value, encoded_cbor: &mut Vec<u8>) -> CtapResult<
 
 /// Resets the all state for a CTAP Reset command.
 pub fn reset(env: &mut impl Env) -> CtapResult<()> {
+    #[cfg(feature = "fingerprint")]
+    {
+        let template_infos = env.persist().template_infos()?;
+        for template_info in template_infos {
+            env.fingerprint()
+                .remove_enrollment(&template_info.template_id)?;
+            env.persist()
+                .remove_template_id(&template_info.template_id)?;
+        }
+    }
     env.persist().reset()?;
     env.key_store().reset()?;
     storage::init(env)
@@ -270,6 +280,7 @@ fn truncate_to_char_boundary(s: &str, mut max: usize) -> &str {
 fn map_uv_block_error(result: CtapResult<()>) -> CtapResult<()> {
     result.map_err(|e| match e {
         Ctap2StatusCode::CTAP2_ERR_UV_BLOCKED => Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED,
+        Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED => Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION,
         other => other,
     })
 }
@@ -771,6 +782,9 @@ impl<E: Env> CtapState<E> {
             }
             pin_uv_auth_protocol.ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?;
         }
+        if let Some(pin_uv_auth_protocol) = pin_uv_auth_protocol {
+            check_pin_uv_auth_protocol(env, pin_uv_auth_protocol)?;
+        }
         Ok(())
     }
 
@@ -834,11 +848,13 @@ impl<E: Env> CtapState<E> {
         let has_pin_uv_auth_param = pin_uv_auth_param.is_some();
         let mut flags = match pin_uv_auth_param {
             Some(pin_uv_auth_param) => {
-                // This case is not mentioned in CTAP2.1, so we keep 2.0 logic.
-                if env.persist().pin_hash()?.is_none() {
+                // CTAP2.1 only verifies pinUvAuthParam if the authenticator is protected by
+                // some form of user verification. Without one, keep the CTAP2.0 error.
+                if !storage::has_user_verification(env)? {
                     return Err(Ctap2StatusCode::CTAP2_ERR_PIN_NOT_SET);
                 }
                 self.client_pin.verify_pin_uv_auth_token(
+                    env,
                     &client_data_hash,
                     &pin_uv_auth_param,
                     pin_uv_auth_protocol.ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?,
@@ -864,8 +880,10 @@ impl<E: Env> CtapState<E> {
                     if storage::has_always_uv(env)? {
                         return Err(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED);
                     }
-                    // Corresponds to makeCredUvNotRqd set to true.
-                    if options.rk && env.persist().pin_hash()?.is_some() {
+                    // Corresponds to makeCredUvNotRqd set to true: only discoverable
+                    // credentials need user verification, if the authenticator is protected
+                    // by some form of user verification.
+                    if options.rk && storage::has_user_verification(env)? {
                         return Err(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED);
                     }
                     0x00
@@ -880,6 +898,9 @@ impl<E: Env> CtapState<E> {
         let rp_id_hash = Sha::<E>::digest(rp_id.as_bytes());
         if let Some(exclude_list) = exclude_list {
             for cred_desc in exclude_list {
+                if cred_desc.key_type != PublicKeyCredentialType::PublicKey {
+                    continue;
+                }
                 if filter_listed_resident_credential(
                     storage::find_credential(env, &rp_id, &cred_desc.key_id)?,
                     has_uv,
@@ -894,7 +915,12 @@ impl<E: Env> CtapState<E> {
                 {
                     // Perform this check, so bad actors can't brute force exclude_list
                     // without user interaction.
-                    let _ = check_user_presence(env, channel);
+                    if !self.has_valid_up(has_pin_uv_auth_param, options.uv) {
+                        match check_user_presence(env, channel) {
+                            Ok(()) | Err(Ctap2StatusCode::CTAP2_ERR_USER_ACTION_TIMEOUT) => {}
+                            Err(status) => return Err(status),
+                        }
+                    }
                     return Err(Ctap2StatusCode::CTAP2_ERR_CREDENTIAL_EXCLUDED);
                 }
             }
@@ -933,7 +959,10 @@ impl<E: Env> CtapState<E> {
         };
         let large_blob_key = match (options.rk, extensions.large_blob_key) {
             (true, Some(true)) => Some(env.rng().gen_uniform_u8x32().to_vec()),
-            _ => None,
+            (false, Some(true)) | (_, Some(false)) => {
+                return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION);
+            }
+            (_, None) => None,
         };
 
         // We decide on the algorithm early, but delay key creation since it takes time.
@@ -1166,6 +1195,9 @@ impl<E: Env> CtapState<E> {
         has_uv: bool,
     ) -> CtapResult<Option<PublicKeyCredentialSource>> {
         for allowed_credential in allow_list {
+            if allowed_credential.key_type != PublicKeyCredentialType::PublicKey {
+                continue;
+            }
             let credential = filter_listed_resident_credential(
                 storage::find_credential(env, rp_id, &allowed_credential.key_id)?,
                 has_uv,
@@ -1211,11 +1243,13 @@ impl<E: Env> CtapState<E> {
         let has_pin_uv_auth_param = pin_uv_auth_param.is_some();
         let mut flags = match pin_uv_auth_param {
             Some(pin_uv_auth_param) => {
-                // This case is not mentioned in CTAP2.1, so we keep 2.0 logic.
-                if env.persist().pin_hash()?.is_none() {
+                // CTAP2.1 only verifies pinUvAuthParam if the authenticator is protected by
+                // some form of user verification. Without one, keep the CTAP2.0 error.
+                if !storage::has_user_verification(env)? {
                     return Err(Ctap2StatusCode::CTAP2_ERR_PIN_NOT_SET);
                 }
                 self.client_pin.verify_pin_uv_auth_token(
+                    env,
                     &client_data_hash,
                     &pin_uv_auth_param,
                     pin_uv_auth_protocol.ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?,
@@ -1294,8 +1328,10 @@ impl<E: Env> CtapState<E> {
         let credential = credential.ok_or(Ctap2StatusCode::CTAP2_ERR_NO_CREDENTIALS)?;
 
         // This check comes before CTAP2_ERR_NO_CREDENTIALS in CTAP 2.0.
-        if options.up && !self.has_valid_up(has_pin_uv_auth_param, options.uv) {
-            check_user_presence(env, channel)?;
+        if options.up {
+            if !self.has_valid_up(has_pin_uv_auth_param, options.uv) {
+                check_user_presence(env, channel)?;
+            }
             self.client_pin.clear_token_flags();
         }
 
@@ -1402,9 +1438,7 @@ impl<E: Env> CtapState<E> {
                 max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
                 transports: Some(vec![AuthenticatorTransport::Usb]),
                 algorithms: Some(SUPPORTED_CRED_PARAMS.to_vec()),
-                max_serialized_large_blob_array: Some(
-                    env.customization().max_large_blob_array_size() as u64,
-                ),
+                max_serialized_large_blob_array: Some(MAX_LARGE_BLOB_ARRAY_SIZE as u64),
                 force_pin_change: Some(env.persist().has_force_pin_change()?),
                 min_pin_length: storage::min_pin_length(env)?,
                 firmware_version: env.firmware_version(),
@@ -1444,15 +1478,7 @@ impl<E: Env> CtapState<E> {
         self.client_pin.reset(env);
 
         #[cfg(feature = "fingerprint")]
-        {
-            let template_infos = env.persist().template_infos()?;
-            for template_info in template_infos {
-                env.fingerprint()
-                    .remove_enrollment(&template_info.template_id)?;
-                env.persist()
-                    .remove_template_id(&template_info.template_id)?;
-            }
-        }
+        self.fingerprint_enrollment_status.clear();
 
         #[cfg(feature = "ctap1")]
         {
@@ -1513,11 +1539,13 @@ mod test {
     use super::pin_protocol::{PinProtocol, authenticate_pin_uv_auth_token};
     use super::*;
     use crate::api::crypto::ecdh::SecretKey as _;
+    #[cfg(feature = "config_command")]
     use crate::api::customization;
     use crate::api::key_store::CBOR_CREDENTIAL_ID_SIZE;
     use crate::ctap::command::AuthenticatorLargeBlobsParameters;
     use crate::env::EcdhSk;
     use crate::env::test::TestEnv;
+    #[cfg(feature = "config_command")]
     use crate::test_helpers;
     use cbor::{cbor_array, cbor_array_vec, cbor_map};
 
@@ -1574,12 +1602,16 @@ mod test {
     }
 
     #[test]
-    #[cfg(feature = "fingerprint")]
     fn test_get_info() {
         let mut env = TestEnv::default();
         let aaguid = env.persist().aaguid().unwrap();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
         let info_reponse = ctap_state.process_command(&mut env, &[0x04], DUMMY_CHANNEL);
+
+        #[cfg(feature = "fingerprint")]
+        let uv_attempts = Some(env.customization().preferred_platform_uv_attempts() as u64);
+        #[cfg(not(feature = "fingerprint"))]
+        let uv_attempts: Option<u64> = None;
 
         // Fails when removing `to_vec` for `SUPPORTED_CRED_PARAMS` as linted.
         #[allow(clippy::unnecessary_to_owned)]
@@ -1602,20 +1634,16 @@ mod test {
                 "ep" => env.customization().enterprise_attestation_mode().map(|_| false),
                 "rk" => true,
                 "up" => true,
-                "uv" => false,
-                #[cfg(feature = "config_command")]
-                "uvAcfg" => true,
-                #[cfg(feature = "config_command")]
+                "uv" => cfg!(feature = "fingerprint").then_some(false),
+                "uvAcfg" => cfg!(feature = "config_command").then_some(true),
                 "alwaysUv" => false,
                 "credMgmt" => true,
-                #[cfg(feature = "config_command")]
-                "authnrCfg" => true,
-                "bioEnroll" => false,
+                "authnrCfg" => cfg!(feature = "config_command").then_some(true),
+                "bioEnroll" => cfg!(feature = "fingerprint").then_some(false),
                 "clientPin" => false,
                 "largeBlobs" => true,
                 "pinUvAuthToken" => true,
-                #[cfg(feature = "config_command")]
-                "setMinPINLength" => true,
+                "setMinPINLength" => cfg!(feature = "config_command").then_some(true),
                 "makeCredUvNotRqd" => true,
             },
             0x05 => env.customization().max_msg_size() as u64,
@@ -1624,77 +1652,14 @@ mod test {
             0x08 => MAX_CREDENTIAL_ID_SIZE as u64,
             0x09 => cbor_array!["usb"],
             0x0A => cbor_array_vec!(SUPPORTED_CRED_PARAMS.to_vec()),
-            0x0B => env.customization().max_large_blob_array_size() as u64,
+            0x0B => MAX_LARGE_BLOB_ARRAY_SIZE as u64,
             0x0C => false,
             0x0D => storage::min_pin_length(&mut env).unwrap() as u64,
             0x0E => 0,
             0x0F => env.customization().max_cred_blob_length() as u64,
             0x10 => env.customization().max_rp_ids_length() as u64,
-            0x11 => env.customization().preferred_platform_uv_attempts() as u64,
-            0x12 => 0x02,
-            0x14 => storage::remaining_credentials(&mut env).unwrap() as u64,
-        };
-
-        let mut response_cbor = vec![0x00];
-        assert!(cbor_write(expected_cbor, &mut response_cbor).is_ok());
-        assert_eq!(info_reponse, response_cbor);
-    }
-
-    #[test]
-    #[cfg(not(feature = "fingerprint"))]
-    fn test_get_info() {
-        let mut env = TestEnv::default();
-        let aaguid = env.persist().aaguid().unwrap();
-        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
-        let info_reponse = ctap_state.process_command(&mut env, &[0x04], DUMMY_CHANNEL);
-
-        // Fails when removing `to_vec` for `SUPPORTED_CRED_PARAMS` as linted.
-        #[allow(clippy::unnecessary_to_owned)]
-        let expected_cbor = cbor_map_options! {
-             0x01 => cbor_array_vec![vec![
-                    #[cfg(feature = "ctap1")]
-                    String::from(U2F_VERSION_STRING),
-                    String::from(FIDO2_VERSION_STRING),
-                    String::from(FIDO2_1_VERSION_STRING),
-                ]],
-            0x02 => cbor_array![
-                    String::from("hmac-secret"),
-                    String::from("credProtect"),
-                    String::from("minPinLength"),
-                    String::from("credBlob"),
-                    String::from("largeBlobKey"),
-                ],
-            0x03 => &aaguid[..],
-            0x04 => cbor_map_options! {
-                "ep" => env.customization().enterprise_attestation_mode().map(|_| false),
-                "rk" => true,
-                "up" => true,
-                #[cfg(feature = "config_command")]
-                "uvAcfg" => true,
-                #[cfg(feature = "config_command")]
-                "alwaysUv" => false,
-                "credMgmt" => true,
-                #[cfg(feature = "config_command")]
-                "authnrCfg" => true,
-                "clientPin" => false,
-                "largeBlobs" => true,
-                "pinUvAuthToken" => true,
-                #[cfg(feature = "config_command")]
-                "setMinPINLength" => true,
-                "makeCredUvNotRqd" => true,
-            },
-            0x05 => env.customization().max_msg_size() as u64,
-            0x06 => cbor_array![2, 1],
-            0x07 => env.customization().max_credential_count_in_list().map(|c| c as u64),
-            0x08 => MAX_CREDENTIAL_ID_SIZE as u64,
-            0x09 => cbor_array!["usb"],
-            0x0A => cbor_array_vec!(SUPPORTED_CRED_PARAMS.to_vec()),
-            0x0B => env.customization().max_large_blob_array_size() as u64,
-            0x0C => false,
-            0x0D => storage::min_pin_length(&mut env).unwrap() as u64,
-            0x0E => 0,
-            0x0F => env.customization().max_cred_blob_length() as u64,
-            0x10 => env.customization().max_rp_ids_length() as u64,
+            0x11 => uv_attempts,
+            0x12 => cfg!(feature = "fingerprint").then_some(0x02),
             0x14 => storage::remaining_credentials(&mut env).unwrap() as u64,
         };
 
@@ -1853,7 +1818,7 @@ mod test {
             create_make_credential_parameters_with_exclude_list(&excluded_credential_id);
         let excluded_credential_source = PublicKeyCredentialSource {
             key_type: PublicKeyCredentialType::PublicKey,
-            credential_id: excluded_credential_id,
+            credential_id: excluded_credential_id.clone(),
             wrapped_private_key,
             rp_id: String::from("example.com"),
             user_handle: vec![],
@@ -1867,6 +1832,62 @@ mod test {
         };
         assert!(storage::store_credential(&mut env, excluded_credential_source).is_ok());
 
+        let make_credential_response = ctap_state.process_make_credential(
+            &mut env,
+            make_credential_params.clone(),
+            DUMMY_CHANNEL,
+        );
+        assert_eq!(
+            make_credential_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_CREDENTIAL_EXCLUDED)
+        );
+
+        // Timeout waiting for user presence still returns CTAP2_ERR_CREDENTIAL_EXCLUDED.
+        let clock = env.clock().clone();
+        env.user_presence().set(move || {
+            clock.advance(100);
+            Err(UserPresenceError::Timeout)
+        });
+        let make_credential_response = ctap_state.process_make_credential(
+            &mut env,
+            make_credential_params.clone(),
+            DUMMY_CHANNEL,
+        );
+        assert_eq!(
+            make_credential_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_CREDENTIAL_EXCLUDED)
+        );
+
+        // Cancellation while waiting for user presence propagates CTAP2_ERR_KEEPALIVE_CANCEL.
+        env.user_presence().set(|| Err(UserPresenceError::Canceled));
+        let make_credential_response = ctap_state.process_make_credential(
+            &mut env,
+            make_credential_params.clone(),
+            DUMMY_CHANNEL,
+        );
+        assert_eq!(
+            make_credential_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL)
+        );
+
+        // When pinUvAuthToken already has userPresent = true, excludeList does not wait for UP.
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x88; 32];
+        let pin_uv_auth_protocol = PinUvAuthProtocol::V2;
+        ctap_state.client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            pin_uv_auth_protocol,
+        );
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+        let mut make_credential_params = make_credential_params;
+        make_credential_params.pin_uv_auth_param = Some(authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &make_credential_params.client_data_hash,
+            pin_uv_auth_protocol,
+        ));
+        make_credential_params.pin_uv_auth_protocol = Some(pin_uv_auth_protocol);
         let make_credential_response =
             ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
         assert_eq!(
@@ -2039,30 +2060,33 @@ mod test {
         check_make_response(&mut env, &make_credential_response, 0x41, 0x20, &[]);
 
         // Second part: The extension is used.
-        assert_eq!(
-            storage::set_min_pin_length_rp_ids(&mut env, vec!["example.com".to_string()]),
-            Ok(())
-        );
+        #[cfg(feature = "config_command")]
+        {
+            assert_eq!(
+                storage::set_min_pin_length_rp_ids(&mut env, vec!["example.com".to_string()]),
+                Ok(())
+            );
 
-        let extensions = MakeCredentialExtensions {
-            min_pin_length: true,
-            ..Default::default()
-        };
-        let mut make_credential_params = create_minimal_make_credential_parameters();
-        make_credential_params.extensions = extensions;
-        let make_credential_response =
-            ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
-        let expected_extension_cbor = [
-            0xA1, 0x6C, 0x6D, 0x69, 0x6E, 0x50, 0x69, 0x6E, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68,
-            0x04,
-        ];
-        check_make_response(
-            &mut env,
-            &make_credential_response,
-            0xC1,
-            0x20,
-            &expected_extension_cbor,
-        );
+            let extensions = MakeCredentialExtensions {
+                min_pin_length: true,
+                ..Default::default()
+            };
+            let mut make_credential_params = create_minimal_make_credential_parameters();
+            make_credential_params.extensions = extensions;
+            let make_credential_response =
+                ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
+            let expected_extension_cbor = [
+                0xA1, 0x6C, 0x6D, 0x69, 0x6E, 0x50, 0x69, 0x6E, 0x4C, 0x65, 0x6E, 0x67, 0x74, 0x68,
+                0x04,
+            ];
+            check_make_response(
+                &mut env,
+                &make_credential_response,
+                0xC1,
+                0x20,
+                &expected_extension_cbor,
+            );
+        }
     }
 
     #[test]
@@ -2140,6 +2164,12 @@ mod test {
         };
         let mut make_credential_params = create_minimal_make_credential_parameters();
         make_credential_params.extensions = extensions;
+        let mut non_rk_params = make_credential_params.clone();
+        non_rk_params.options.rk = false;
+        assert_eq!(
+            ctap_state.process_make_credential(&mut env, non_rk_params, DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION)
+        );
         let make_credential_response =
             ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
         let large_blob_key = match make_credential_response.unwrap() {
@@ -2247,6 +2277,23 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_resident_process_make_credential_with_uv_method_without_pin() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        env.create_fingerprint().unwrap();
+
+        let make_credential_params = create_minimal_make_credential_parameters();
+        let make_credential_response =
+            ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
+        assert_eq!(
+            make_credential_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "config_command")]
     fn test_process_make_credential_with_pin_always_uv() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
@@ -2272,6 +2319,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "config_command")]
     fn check_ep(make_credential_response: CtapResult<ResponseData>, has_ep: bool) {
         let ep_att = if has_ep { Some(true) } else { None };
         match make_credential_response.unwrap() {
@@ -2283,6 +2331,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_process_make_credential_with_enterprise_attestation_vendor_facilitated() {
         let mut env = TestEnv::default();
         env.customization_mut().setup_enterprise_attestation(
@@ -2329,6 +2378,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_process_make_credential_with_enterprise_attestation_platform_managed() {
         let mut env = TestEnv::default();
         env.customization_mut().setup_enterprise_attestation(
@@ -2365,6 +2415,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_process_make_credential_with_enterprise_attestation_invalid() {
         let mut env = TestEnv::default();
         env.customization_mut()
@@ -2587,6 +2638,131 @@ mod test {
         );
     }
 
+    #[cfg(feature = "fingerprint")]
+    fn test_helper_process_make_credential_with_uv_token_without_pin(
+        pin_uv_auth_protocol: PinUvAuthProtocol,
+    ) {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x91; PIN_TOKEN_LENGTH];
+        let client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            pin_uv_auth_protocol,
+        );
+
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        ctap_state.client_pin = client_pin;
+        // Built-in UV is enrolled, but no PIN is set: the token came from
+        // getPinUvAuthTokenUsingUvWithPermissions.
+        env.create_fingerprint().unwrap();
+        assert!(env.persist().pin_hash().unwrap().is_none());
+
+        let client_data_hash = [0xCD];
+        let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &client_data_hash,
+            pin_uv_auth_protocol,
+        );
+        let mut make_credential_params = create_minimal_make_credential_parameters();
+        make_credential_params.pin_uv_auth_param = Some(pin_uv_auth_param);
+        make_credential_params.pin_uv_auth_protocol = Some(pin_uv_auth_protocol);
+        let make_credential_response =
+            ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
+
+        check_make_response(&mut env, &make_credential_response, 0x45, 0x20, &[]);
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_make_credential_with_uv_token_without_pin_v1() {
+        test_helper_process_make_credential_with_uv_token_without_pin(PinUvAuthProtocol::V1);
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_make_credential_with_uv_token_without_pin_v2() {
+        test_helper_process_make_credential_with_uv_token_without_pin(PinUvAuthProtocol::V2);
+    }
+
+    #[cfg(feature = "fingerprint")]
+    fn test_helper_process_get_assertion_with_uv_token_without_pin(
+        pin_uv_auth_protocol: PinUvAuthProtocol,
+    ) {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x91; PIN_TOKEN_LENGTH];
+        let client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            pin_uv_auth_protocol,
+        );
+
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        let make_credential_params = create_minimal_make_credential_parameters();
+        assert!(
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .is_ok()
+        );
+
+        ctap_state.client_pin = client_pin;
+        env.create_fingerprint().unwrap();
+        assert!(env.persist().pin_hash().unwrap().is_none());
+
+        let client_data_hash = vec![0xCD];
+        let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &client_data_hash,
+            pin_uv_auth_protocol,
+        );
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash,
+            allow_list: None,
+            extensions: GetAssertionExtensions::default(),
+            options: GetAssertionOptions {
+                up: true,
+                uv: false,
+            },
+            pin_uv_auth_param: Some(pin_uv_auth_param),
+            pin_uv_auth_protocol: Some(pin_uv_auth_protocol),
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL);
+        assert!(get_assertion_response.is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_get_assertion_with_uv_token_without_pin_v1() {
+        test_helper_process_get_assertion_with_uv_token_without_pin(PinUvAuthProtocol::V1);
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_process_get_assertion_with_uv_token_without_pin_v2() {
+        test_helper_process_get_assertion_with_uv_token_without_pin(PinUvAuthProtocol::V2);
+    }
+
+    #[test]
+    fn test_process_make_credential_with_token_without_uv_method() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let mut make_credential_params = create_minimal_make_credential_parameters();
+        make_credential_params.pin_uv_auth_param = Some(vec![0xA4; 16]);
+        make_credential_params.pin_uv_auth_protocol = Some(PinUvAuthProtocol::V2);
+        let make_credential_response =
+            ctap_state.process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL);
+        assert_eq!(
+            make_credential_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_PIN_NOT_SET)
+        );
+    }
+
     #[test]
     #[cfg(feature = "fingerprint")]
     fn test_process_get_assertion_up_through_fingerprint() {
@@ -2631,6 +2807,73 @@ mod test {
     }
 
     #[test]
+    fn test_process_get_assertion_cached_up() {
+        let mut env = TestEnv::default();
+        let key_agreement_key = EcdhSk::<TestEnv>::random(env.rng());
+        let pin_uv_auth_token = [0x88; 32];
+        let pin_uv_auth_protocol = PinUvAuthProtocol::V2;
+        let client_pin = ClientPin::<TestEnv>::new_test(
+            &mut env,
+            key_agreement_key,
+            pin_uv_auth_token,
+            pin_uv_auth_protocol,
+        );
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        let make_credential_params = create_minimal_make_credential_parameters();
+        assert!(
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .is_ok()
+        );
+        ctap_state.client_pin = client_pin;
+        env.persist().set_pin(&[0u8; 16], 4).unwrap();
+
+        env.user_presence().set(|| Err(UserPresenceError::Canceled));
+        let client_data_hash = vec![0xCD];
+        let pin_uv_auth_param = authenticate_pin_uv_auth_token(
+            &pin_uv_auth_token,
+            &client_data_hash,
+            pin_uv_auth_protocol,
+        );
+        let make_get_assertion_params = || AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: client_data_hash.clone(),
+            allow_list: None,
+            extensions: GetAssertionExtensions::default(),
+            options: GetAssertionOptions {
+                up: true,
+                uv: false,
+            },
+            pin_uv_auth_param: Some(pin_uv_auth_param.clone()),
+            pin_uv_auth_protocol: Some(pin_uv_auth_protocol),
+        };
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, make_get_assertion_params(), DUMMY_CHANNEL);
+        let expected_user = PublicKeyCredentialUserEntity {
+            user_id: vec![0x1D],
+            user_name: None,
+            user_display_name: None,
+            user_icon: None,
+        };
+        let signature_counter = env.persist().global_signature_counter().unwrap();
+        check_assertion_response_with_user(
+            get_assertion_response,
+            Some(expected_user),
+            0x05,
+            signature_counter,
+            None,
+            &[],
+        );
+
+        let get_assertion_response =
+            ctap_state.process_get_assertion(&mut env, make_get_assertion_params(), DUMMY_CHANNEL);
+        assert_eq!(
+            get_assertion_response,
+            Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
+        );
+    }
+
+    #[test]
     #[cfg(not(feature = "fingerprint"))]
     fn test_process_get_assertion_no_uv_from_fingerprint() {
         let mut env = TestEnv::default();
@@ -2658,6 +2901,56 @@ mod test {
         assert_eq!(
             get_assertion_response,
             Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION)
+        );
+    }
+
+    #[test]
+    fn test_unknown_credential_descriptor_type_ignored() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        let excluded_credential_id = vec![0x01, 0x23, 0x45, 0x67];
+        let excluded_credential_source = PublicKeyCredentialSource {
+            key_type: PublicKeyCredentialType::PublicKey,
+            credential_id: excluded_credential_id.clone(),
+            wrapped_private_key: PrivateKey::new_ecdsa(&mut env).to_cbor(),
+            rp_id: String::from("example.com"),
+            user_handle: vec![0x01],
+            user_display_name: None,
+            cred_protect_policy: None,
+            creation_order: 0,
+            user_name: None,
+            user_icon: None,
+            cred_blob: None,
+            large_blob_key: None,
+        };
+        storage::store_credential(&mut env, excluded_credential_source).unwrap();
+
+        let unknown_descriptor = PublicKeyCredentialDescriptor {
+            key_type: PublicKeyCredentialType::Unknown,
+            key_id: excluded_credential_id,
+            transports: None,
+        };
+        let mut make_credential_params = create_minimal_make_credential_parameters();
+        make_credential_params.exclude_list = Some(vec![unknown_descriptor.clone()]);
+        assert!(
+            ctap_state
+                .process_make_credential(&mut env, make_credential_params, DUMMY_CHANNEL)
+                .is_ok()
+        );
+
+        let get_assertion_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("example.com"),
+            client_data_hash: vec![0xCD],
+            allow_list: Some(vec![unknown_descriptor]),
+            extensions: GetAssertionExtensions::default(),
+            options: GetAssertionOptions::default(),
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        assert_eq!(
+            ctap_state.process_get_assertion(&mut env, get_assertion_params, DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_NO_CREDENTIALS)
         );
     }
 
@@ -3570,6 +3863,30 @@ mod test {
         let response =
             ctap_state.process_parsed_command(&mut env, Command::AuthenticatorReset, DUMMY_CHANNEL);
         assert_eq!(response, Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED));
+    }
+
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_reset_removes_fingerprints() {
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        env.create_fingerprint().unwrap();
+        assert_eq!(perform_built_in_uv(&mut env, DUMMY_CHANNEL, false), Ok(()));
+
+        let response =
+            ctap_state.process_parsed_command(&mut env, Command::AuthenticatorReset, DUMMY_CHANNEL);
+        assert_eq!(response, Ok(ResponseData::AuthenticatorReset));
+        assert_eq!(env.persist().template_infos(), Ok(vec![]));
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
+            Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
+        );
+        env.persist().store_template_id(vec![0x00]).unwrap();
+        assert_eq!(
+            perform_built_in_uv(&mut env, DUMMY_CHANNEL, false),
+            Err(Ctap2StatusCode::CTAP2_ERR_UV_INVALID)
+        );
     }
 
     #[test]

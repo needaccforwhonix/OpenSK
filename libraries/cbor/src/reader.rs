@@ -149,14 +149,20 @@ impl<'a> Reader<'a> {
     }
 
     fn read_byte_string_content(&mut self, size_value: u64) -> Result<Value, DecoderError> {
-        match self.read_bytes(size_value as usize) {
+        // Casting a u64 length to usize would silently truncate it on 32-bit
+        // platforms, so a string that long could be accepted with a shorter
+        // length than announced. Reject it as incomplete data instead, which is
+        // what a 64-bit platform returns for the same input.
+        let length = usize::try_from(size_value).map_err(|_| DecoderError::IncompleteCborData)?;
+        match self.read_bytes(length) {
             Some(bytes) => Ok(cbor_bytes_lit!(bytes)),
             None => Err(DecoderError::IncompleteCborData),
         }
     }
 
     fn read_text_string_content(&mut self, size_value: u64) -> Result<Value, DecoderError> {
-        match self.read_bytes(size_value as usize) {
+        let length = usize::try_from(size_value).map_err(|_| DecoderError::IncompleteCborData)?;
+        match self.read_bytes(length) {
             Some(bytes) => match str::from_utf8(bytes) {
                 Ok(s) => Ok(cbor_text!(s)),
                 Err(_) => Err(DecoderError::InvalidUtf8),
@@ -254,12 +260,16 @@ mod test {
                 vec![0x1B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
             ),
             (
-                core::i64::MAX,
+                i64::MAX as u64,
                 vec![0x1B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            ),
+            (
+                u64::MAX,
+                vec![0x1B, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             ),
         ];
         for (unsigned, mut cbor) in cases {
-            assert_eq!(read(&cbor), Ok(cbor_int!(unsigned)));
+            assert_eq!(read(&cbor), Ok(cbor_unsigned!(unsigned)));
             cbor.push(0x01);
             assert_eq!(read(&cbor), Err(DecoderError::ExtraneousData));
         }
@@ -316,7 +326,7 @@ mod test {
             (-1000000, vec![0x3A, 0x00, 0x0F, 0x42, 0x3F]),
             (-4294967296, vec![0x3A, 0xFF, 0xFF, 0xFF, 0xFF]),
             (
-                core::i64::MIN,
+                i64::MIN,
                 vec![0x3B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
             ),
         ];
@@ -344,6 +354,17 @@ mod test {
     }
 
     #[test]
+    fn test_read_byte_string_with_length_beyond_usize() {
+        // A byte string announcing more than usize::MAX bytes cannot be read on a
+        // 32-bit platform. The input must be rejected instead of being truncated
+        // to a shorter string, so that all platforms agree on the result.
+        let cbor = vec![
+            0x5B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // 2^32 bytes
+        ];
+        assert_eq!(read(&cbor), Err(DecoderError::IncompleteCborData));
+    }
+
+    #[test]
     fn test_read_text_string() {
         let unicode_3byte = vec![0xE6, 0xB0, 0xB4];
         let cases = vec![
@@ -363,6 +384,15 @@ mod test {
             cbor.push(0x01);
             assert_eq!(read(&cbor), Err(DecoderError::ExtraneousData));
         }
+    }
+
+    #[test]
+    fn test_read_text_string_with_length_beyond_usize() {
+        // Same as the byte string case above, for text strings.
+        let cbor = vec![
+            0x7B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // 2^32 bytes
+        ];
+        assert_eq!(read(&cbor), Err(DecoderError::IncompleteCborData));
     }
 
     #[test]
@@ -597,6 +627,18 @@ mod test {
     }
 
     #[test]
+    fn test_read_tagged_nesting_limit() {
+        assert_eq!(
+            read_nested(&[0xc0, 0x00], Some(0)),
+            Err(DecoderError::TooMuchNesting)
+        );
+        assert_eq!(
+            read_nested(&[0xc0, 0x00], Some(1)),
+            Ok(cbor_tagged!(0, cbor_int!(0)))
+        );
+    }
+
+    #[test]
     fn test_read_integer_out_of_range() {
         let cases = vec![
             // The positive case is impossible since we support u64.
@@ -704,6 +746,26 @@ mod test {
         );
         reader = Reader::new(&map_cbor);
         assert!(reader.decode_complete_data_item(Some(2)).is_ok());
+    }
+
+    #[test]
+    fn test_read_default_nesting_boundary() {
+        let mut bytes = vec![0x81; 127]; // 127 nested one-element arrays
+        bytes.push(0x00); // 0
+        assert!(read(&bytes).is_ok());
+        bytes.insert(0, 0x81); // one more one-element array
+        assert_eq!(read(&bytes), Err(DecoderError::TooMuchNesting));
+    }
+
+    #[test]
+    fn test_read_nested_unlimited() {
+        let mut value = cbor_int!(0);
+        for _ in 0..128 {
+            value = cbor_array![value];
+        }
+        let mut bytes = vec![0x81; 128]; // 128 nested one-element arrays
+        bytes.push(0x00); // 0
+        assert_eq!(read_nested(&bytes, None), Ok(value));
     }
 
     #[test]

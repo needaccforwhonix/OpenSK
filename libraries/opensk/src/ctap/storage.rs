@@ -144,9 +144,12 @@ pub fn update_credential<E: Env>(
     user: PublicKeyCredentialUserEntity,
 ) -> CtapResult<()> {
     let (key, mut credential) = find_credential_item(env, credential_id)?;
-    credential.user_name = user.user_name;
-    credential.user_display_name = user.user_display_name;
-    credential.user_icon = user.user_icon;
+    if user.user_id != credential.user_handle {
+        return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+    }
+    credential.user_name = user.user_name.filter(|s| !s.is_empty());
+    credential.user_display_name = user.user_display_name.filter(|s| !s.is_empty());
+    credential.user_icon = user.user_icon.filter(|s| !s.is_empty());
     let value = serialize_credential(credential)?;
     env.persist().write_credential_bytes(key, &value)
 }
@@ -287,6 +290,18 @@ pub fn enterprise_attestation(env: &mut impl Env) -> CtapResult<bool> {
 #[cfg(feature = "config_command")]
 pub fn enable_enterprise_attestation(env: &mut impl Env) -> CtapResult<()> {
     env.persist().enable_enterprise_attestation()
+}
+
+/// Returns whether the authenticator is protected by some form of user verification.
+///
+/// That is the case if a PIN is set, or a built-in user verification method is enrolled. Both
+/// can provide a pinUvAuthToken, which OpenSK always supports.
+pub fn has_user_verification(env: &mut impl Env) -> CtapResult<bool> {
+    #[cfg(feature = "fingerprint")]
+    if !env.persist().template_infos()?.is_empty() {
+        return Ok(true);
+    }
+    Ok(env.persist().pin_hash()?.is_some())
 }
 
 /// Returns whether alwaysUv is enabled.
@@ -452,8 +467,7 @@ mod test {
     #[test]
     fn test_update_credential() {
         let mut env = TestEnv::default();
-        let user = PublicKeyCredentialUserEntity {
-            // User ID is ignored.
+        let mut user = PublicKeyCredentialUserEntity {
             user_id: vec![0x00],
             user_name: Some("name".to_string()),
             user_display_name: Some("display_name".to_string()),
@@ -473,6 +487,11 @@ mod test {
         assert_eq!(stored_credential.user_name, None);
         assert_eq!(stored_credential.user_display_name, None);
         assert_eq!(stored_credential.user_icon, None);
+        assert_eq!(
+            update_credential(&mut env, &credential_id, user.clone()),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+        user.user_id = vec![0x1D];
         assert!(update_credential(&mut env, &credential_id, user.clone()).is_ok());
         let stored_credential = find_credential(&mut env, "example.com", &credential_id)
             .unwrap()
@@ -716,9 +735,12 @@ mod test {
         );
 
         // Changes by the setter are reflected by the getter..
-        let new_min_pin_length = 8;
-        set_min_pin_length(&mut env, new_min_pin_length).unwrap();
-        assert_eq!(min_pin_length(&mut env).unwrap(), new_min_pin_length);
+        #[cfg(feature = "config_command")]
+        {
+            let new_min_pin_length = 8;
+            set_min_pin_length(&mut env, new_min_pin_length).unwrap();
+            assert_eq!(min_pin_length(&mut env).unwrap(), new_min_pin_length);
+        }
     }
 
     #[test]
@@ -732,17 +754,21 @@ mod test {
         );
 
         // Changes by the setter are reflected by the getter.
-        let mut rp_ids = vec![String::from("example.com")];
-        assert_eq!(set_min_pin_length_rp_ids(&mut env, rp_ids.clone()), Ok(()));
-        for rp_id in env.customization().default_min_pin_length_rp_ids() {
-            if !rp_ids.contains(&rp_id) {
-                rp_ids.push(rp_id);
+        #[cfg(feature = "config_command")]
+        {
+            let mut rp_ids = vec![String::from("example.com")];
+            assert_eq!(set_min_pin_length_rp_ids(&mut env, rp_ids.clone()), Ok(()));
+            for rp_id in env.customization().default_min_pin_length_rp_ids() {
+                if !rp_ids.contains(&rp_id) {
+                    rp_ids.push(rp_id);
+                }
             }
+            assert_eq!(min_pin_length_rp_ids(&mut env).unwrap(), rp_ids);
         }
-        assert_eq!(min_pin_length_rp_ids(&mut env).unwrap(), rp_ids);
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_enterprise_attestation() {
         let mut env = TestEnv::default();
 
@@ -767,16 +793,20 @@ mod test {
 
         if env.customization().enforce_always_uv() {
             assert!(has_always_uv(&mut env).unwrap());
+            #[cfg(feature = "config_command")]
             assert_eq!(
                 toggle_always_uv(&mut env),
                 Err(Ctap2StatusCode::CTAP2_ERR_OPERATION_DENIED)
             );
         } else {
             assert!(!has_always_uv(&mut env).unwrap());
-            assert_eq!(toggle_always_uv(&mut env), Ok(()));
-            assert!(has_always_uv(&mut env).unwrap());
-            assert_eq!(toggle_always_uv(&mut env), Ok(()));
-            assert!(!has_always_uv(&mut env).unwrap());
+            #[cfg(feature = "config_command")]
+            {
+                assert_eq!(toggle_always_uv(&mut env), Ok(()));
+                assert!(has_always_uv(&mut env).unwrap());
+                assert_eq!(toggle_always_uv(&mut env), Ok(()));
+                assert!(!has_always_uv(&mut env).unwrap());
+            }
         }
     }
 
@@ -804,6 +834,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_serialize_deserialize_min_pin_length_rp_ids() {
         let rp_ids = vec![String::from("example.com")];
         let serialized = serialize_min_pin_length_rp_ids(rp_ids.clone()).unwrap();

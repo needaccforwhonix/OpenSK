@@ -18,10 +18,10 @@ use super::data_formats::extract_bool;
 use super::data_formats::{
     ClientPinSubCommand, CoseKey, CredentialManagementSubCommand,
     CredentialManagementSubCommandParameters, GetAssertionExtensions, GetAssertionOptions,
-    MakeCredentialExtensions, MakeCredentialOptions, PinUvAuthProtocol,
+    MAX_RP_ID_LENGTH, MakeCredentialExtensions, MakeCredentialOptions, PinUvAuthProtocol,
     PublicKeyCredentialDescriptor, PublicKeyCredentialParameter, PublicKeyCredentialRpEntity,
     PublicKeyCredentialUserEntity, extract_array, extract_byte_string, extract_map,
-    extract_text_string, extract_unsigned, ok_or_missing,
+    extract_text_string, extract_unsigned, extract_usize, ok_or_missing,
 };
 #[cfg(feature = "config_command")]
 use super::data_formats::{ConfigSubCommand, ConfigSubCommandParams, SetMinPinLengthParams};
@@ -33,11 +33,16 @@ use alloc::vec::Vec;
 use arbitrary::Arbitrary;
 use core::convert::TryFrom;
 #[cfg(all(test, feature = "fingerprint"))]
-use enum_iterator::IntoEnumIterator;
+use enum_iterator::{Sequence, all};
 use sk_cbor as cbor;
 #[cfg(feature = "fingerprint")]
 use sk_cbor::cbor_map_options;
 use sk_cbor::destructure_cbor_map;
+
+/// The maximum length of a user handle, in bytes.
+///
+/// The WebAuthn level 2 specification limits user handles to 64 bytes, and rejects empty ones.
+const MAX_USER_HANDLE_LENGTH: usize = 64;
 
 // CTAP specification (version 20190130) section 6.1
 #[derive(Debug, PartialEq, Eq)]
@@ -191,7 +196,20 @@ impl TryFrom<cbor::Value> for AuthenticatorMakeCredentialParameters {
 
         let client_data_hash = extract_byte_string(ok_or_missing(client_data_hash)?)?;
         let rp = PublicKeyCredentialRpEntity::try_from(ok_or_missing(rp)?)?;
+        // An empty or longer RP ID is not a valid domain string, so WebAuthn rejects it
+        // before the request reaches us. Nothing enforces that limit for software that talks
+        // CTAP directly over USB HID, and storing such an oversized ID in a discoverable
+        // credential would push it past the maximum value size of the persistent store.
+        if rp.rp_id.is_empty() || rp.rp_id.len() > MAX_RP_ID_LENGTH {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
         let user = PublicKeyCredentialUserEntity::try_from(ok_or_missing(user)?)?;
+        // WebAuthn requires the user handle to be between 1 and 64 bytes long. Browsers check
+        // this on their side, but nothing prevents other software from talking to us directly
+        // with an oversized handle, which would only fail later, when storing the credential.
+        if user.user_id.is_empty() || user.user_id.len() > MAX_USER_HANDLE_LENGTH {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
 
         let cred_param_vec = extract_array(ok_or_missing(cred_param_vec)?)?;
         let pub_key_cred_params = cred_param_vec
@@ -426,7 +444,7 @@ impl TryFrom<cbor::Value> for AuthenticatorBioEnrollmentParameters {
 
 #[cfg(feature = "fingerprint")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 pub enum BioEnrollmentSubCommand {
     EnrollBegin = 0x01,
     EnrollCaptureNextSample = 0x02,
@@ -488,12 +506,7 @@ impl TryFrom<cbor::Value> for BioEnrollmentSubCommandParams {
         let template_friendly_name = template_friendly_name
             .map(extract_text_string)
             .transpose()?;
-        let timeout_milliseconds = timeout_milliseconds
-            .map(extract_unsigned)
-            .transpose()?
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
+        let timeout_milliseconds = timeout_milliseconds.map(extract_usize).transpose()?;
 
         Ok(BioEnrollmentSubCommandParams {
             template_id,
@@ -540,14 +553,10 @@ impl TryFrom<cbor::Value> for AuthenticatorLargeBlobsParameters {
         }
 
         // careful: some missing parameters here are CTAP1_ERR_INVALID_PARAMETER
-        let get = get.map(extract_unsigned).transpose()?.map(|u| u as usize);
+        let get = get.map(extract_usize).transpose()?;
         let set = set.map(extract_byte_string).transpose()?;
-        let offset =
-            extract_unsigned(offset.ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?)? as usize;
-        let length = length
-            .map(extract_unsigned)
-            .transpose()?
-            .map(|u| u as usize);
+        let offset = extract_usize(offset.ok_or(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?)?;
+        let length = length.map(extract_usize).transpose()?;
         let pin_uv_auth_param = pin_uv_auth_param.map(extract_byte_string).transpose()?;
         let pin_uv_auth_protocol = pin_uv_auth_protocol
             .map(PinUvAuthProtocol::try_from)
@@ -734,6 +743,99 @@ mod test {
     }
 
     #[test]
+    fn test_from_cbor_make_credential_parameters_user_handle_too_long() {
+        let cbor_value = cbor_map! {
+            0x01 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+            0x02 => cbor_map! {
+                "id" => "example.com",
+            },
+            0x03 => cbor_map! {
+                "id" => vec![0x1D; MAX_USER_HANDLE_LENGTH + 1],
+                "name" => "foo",
+            },
+            0x04 => cbor_array![ES256_CRED_PARAM],
+        };
+        assert_eq!(
+            AuthenticatorMakeCredentialParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_make_credential_parameters_empty_user_handle() {
+        let cbor_value = cbor_map! {
+            0x01 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+            0x02 => cbor_map! {
+                "id" => "example.com",
+            },
+            0x03 => cbor_map! {
+                "id" => Vec::<u8>::new(),
+                "name" => "foo",
+            },
+            0x04 => cbor_array![ES256_CRED_PARAM],
+        };
+        assert_eq!(
+            AuthenticatorMakeCredentialParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_make_credential_parameters_empty_rp_id() {
+        let cbor_value = cbor_map! {
+            0x01 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+            0x02 => cbor_map! {
+                "id" => "",
+            },
+            0x03 => cbor_map! {
+                "id" => vec![0x1D],
+                "name" => "foo",
+            },
+            0x04 => cbor_array![ES256_CRED_PARAM],
+        };
+        assert_eq!(
+            AuthenticatorMakeCredentialParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_make_credential_parameters_rp_id_too_long() {
+        let cbor_value = cbor_map! {
+            0x01 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+            0x02 => cbor_map! {
+                "id" => "r".repeat(MAX_RP_ID_LENGTH + 1),
+            },
+            0x03 => cbor_map! {
+                "id" => vec![0x1D],
+                "name" => "foo",
+            },
+            0x04 => cbor_array![ES256_CRED_PARAM],
+        };
+        assert_eq!(
+            AuthenticatorMakeCredentialParameters::try_from(cbor_value),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn test_from_cbor_make_credential_parameters_longest_rp_id() {
+        let cbor_value = cbor_map! {
+            0x01 => vec![0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F],
+            0x02 => cbor_map! {
+                "id" => "r".repeat(MAX_RP_ID_LENGTH),
+            },
+            0x03 => cbor_map! {
+                "id" => vec![0x1D],
+                "name" => "foo",
+            },
+            0x04 => cbor_array![ES256_CRED_PARAM],
+        };
+        let parsed = AuthenticatorMakeCredentialParameters::try_from(cbor_value).unwrap();
+        assert_eq!(parsed.rp.rp_id.len(), MAX_RP_ID_LENGTH);
+    }
+
+    #[test]
     fn test_from_cbor_get_assertion_parameters() {
         let cbor_value = cbor_map! {
             0x01 => "example.com",
@@ -881,8 +983,8 @@ mod test {
         let created_cbor: cbor::Value = sub_command.unwrap().into();
         assert_eq!(created_cbor, cbor_sub_command);
 
-        for command in BioEnrollmentSubCommand::into_enum_iter() {
-            let created_cbor: cbor::Value = command.clone().into();
+        for command in all::<BioEnrollmentSubCommand>() {
+            let created_cbor: cbor::Value = command.into();
             let reconstructed = BioEnrollmentSubCommand::try_from(created_cbor).unwrap();
             assert_eq!(command, reconstructed);
         }
@@ -992,6 +1094,27 @@ mod test {
             get: Some(2),
             set: None,
             offset: 4,
+            length: None,
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        assert_eq!(
+            returned_large_blobs_parameters,
+            expected_large_blobs_parameters
+        );
+
+        // successful get with large values that fit a 32-bit usize; values beyond
+        // that are rejected instead of being truncated to a smaller size
+        let cbor_value = cbor_map! {
+            0x01 => u32::MAX as u64,
+            0x03 => u32::MAX as u64,
+        };
+        let returned_large_blobs_parameters =
+            AuthenticatorLargeBlobsParameters::try_from(cbor_value).unwrap();
+        let expected_large_blobs_parameters = AuthenticatorLargeBlobsParameters {
+            get: Some(u32::MAX as usize),
+            set: None,
+            offset: u32::MAX as usize,
             length: None,
             pin_uv_auth_param: None,
             pin_uv_auth_protocol: None,

@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use arbitrary::Arbitrary;
 use core::convert::TryFrom;
 #[cfg(test)]
-use enum_iterator::IntoEnumIterator;
+use enum_iterator::{Sequence, all};
 use sk_cbor as cbor;
 use sk_cbor::{cbor_array_vec, cbor_map_options, destructure_cbor_map};
 
@@ -36,6 +36,12 @@ use sk_cbor::{cbor_array_vec, cbor_map_options, destructure_cbor_map};
 pub const ES256_ALGORITHM: i64 = -7;
 #[cfg(any(test, feature = "ed25519"))]
 pub const EDDSA_ALGORITHM: i64 = -8;
+
+/// The maximum length of a Relying Party ID, in bytes.
+///
+/// The WebAuthn level 3 specification requires the RP ID to be a valid domain string, which
+/// RFC 1035 limits to 255 octets on the wire (or 253 bytes in presentation format).
+pub(crate) const MAX_RP_ID_LENGTH: usize = 253;
 
 // https://www.w3.org/TR/webauthn/#dictdef-publickeycredentialrpentity
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,12 +203,13 @@ impl From<PublicKeyCredentialParameter> for cbor::Value {
 
 // https://www.w3.org/TR/webauthn/#enumdef-authenticatortransport
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub enum AuthenticatorTransport {
     Usb,
     Nfc,
     Ble,
+    Hybrid,
     Internal,
 }
 
@@ -212,6 +219,7 @@ impl From<AuthenticatorTransport> for cbor::Value {
             AuthenticatorTransport::Usb => "usb",
             AuthenticatorTransport::Nfc => "nfc",
             AuthenticatorTransport::Ble => "ble",
+            AuthenticatorTransport::Hybrid => "hybrid",
             AuthenticatorTransport::Internal => "internal",
         }
         .into()
@@ -227,6 +235,7 @@ impl TryFrom<cbor::Value> for AuthenticatorTransport {
             "usb" => Ok(AuthenticatorTransport::Usb),
             "nfc" => Ok(AuthenticatorTransport::Nfc),
             "ble" => Ok(AuthenticatorTransport::Ble),
+            "hybrid" => Ok(AuthenticatorTransport::Hybrid),
             "internal" => Ok(AuthenticatorTransport::Internal),
             _ => Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE),
         }
@@ -259,10 +268,15 @@ impl TryFrom<cbor::Value> for PublicKeyCredentialDescriptor {
         let transports = match transports {
             Some(exclude_entry) => {
                 let transport_vec = extract_array(exclude_entry)?;
-                let transports = transport_vec
-                    .into_iter()
-                    .map(AuthenticatorTransport::try_from)
-                    .collect::<CtapResult<Vec<AuthenticatorTransport>>>()?;
+                let mut transports = Vec::new();
+                for entry in transport_vec {
+                    let transport_string = extract_text_string(entry)?;
+                    if let Ok(transport) =
+                        AuthenticatorTransport::try_from(cbor::Value::from(transport_string))
+                    {
+                        transports.push(transport);
+                    }
+                }
                 Some(transports)
             }
             None => None,
@@ -548,7 +562,7 @@ impl TryFrom<cbor::Value> for SignatureAlgorithm {
 
 /// The credProtect extension's policies for resident credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 #[allow(clippy::enum_variant_names)]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub enum CredentialProtectionPolicy {
@@ -936,7 +950,7 @@ impl TryFrom<cbor::Value> for PinUvAuthProtocol {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
 pub enum ClientPinSubCommand {
     GetPinRetries = 0x01,
@@ -975,7 +989,7 @@ impl TryFrom<cbor::Value> for ClientPinSubCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 pub enum ConfigSubCommand {
     EnableEnterpriseAttestation = 0x01,
     ToggleAlwaysUv = 0x02,
@@ -1048,7 +1062,17 @@ impl TryFrom<cbor::Value> for SetMinPinLengthParams {
             Some(entry) => Some(
                 extract_array(entry)?
                     .into_iter()
-                    .map(extract_text_string)
+                    .map(|entry| {
+                        let rp_id = extract_text_string(entry)?;
+                        // An empty or longer entry is not a valid domain name, so compliant
+                        // platforms never send one. Such an input is only rejected later, when
+                        // storing the list fails because the serialized value is too large for
+                        // the persistent store.
+                        if rp_id.is_empty() || rp_id.len() > MAX_RP_ID_LENGTH {
+                            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                        }
+                        Ok(rp_id)
+                    })
                     .collect::<CtapResult<Vec<String>>>()?,
             ),
             None => None,
@@ -1098,7 +1122,7 @@ impl TryFrom<u64> for EnterpriseAttestationMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 pub enum CredentialManagementSubCommand {
     GetCredsMetadata = 0x01,
     EnumerateRpsBegin = 0x02,
@@ -1183,6 +1207,15 @@ fn ok_or_cbor_type<T>(value_option: Option<T>) -> CtapResult<T> {
 
 pub fn extract_unsigned(cbor_value: cbor::Value) -> CtapResult<u64> {
     ok_or_cbor_type(cbor_value.extract_unsigned())
+}
+
+/// Extracts an unsigned integer that must fit in a usize.
+///
+/// Values that are too large would be silently truncated by a cast on platforms
+/// with a smaller pointer width, so they are rejected instead.
+pub fn extract_usize(cbor_value: cbor::Value) -> CtapResult<usize> {
+    usize::try_from(extract_unsigned(cbor_value)?)
+        .map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
 }
 
 pub fn extract_integer(cbor_value: cbor::Value) -> CtapResult<i64> {
@@ -1279,6 +1312,29 @@ mod test {
         );
         assert_eq!(
             extract_unsigned(cbor_int!(i64::MIN)),
+            Err(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+    }
+
+    #[test]
+    fn test_extract_usize() {
+        assert_eq!(extract_usize(cbor_int!(123)), Ok(123));
+        assert_eq!(extract_usize(cbor_int!(0)), Ok(0));
+        // The largest value that fits a 32-bit usize is still accepted.
+        assert_eq!(
+            extract_usize(cbor_int!(u32::MAX as i64)),
+            Ok(u32::MAX as usize)
+        );
+        assert_eq!(
+            extract_usize(cbor_int!(-1)),
+            Err(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+        assert_eq!(
+            extract_usize(cbor_bool!(true)),
+            Err(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+        assert_eq!(
+            extract_usize(cbor_text!("foo")),
             Err(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
         );
     }
@@ -1615,7 +1671,7 @@ mod test {
         let expected_error = Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE);
         assert_eq!(policy_error, expected_error);
 
-        for policy in CredentialProtectionPolicy::into_enum_iter() {
+        for policy in all::<CredentialProtectionPolicy>() {
             let created_cbor: cbor::Value = policy.into();
             let reconstructed = CredentialProtectionPolicy::try_from(created_cbor).unwrap();
             assert_eq!(policy, reconstructed);
@@ -1635,7 +1691,7 @@ mod test {
         let created_cbor: cbor::Value = authenticator_transport.unwrap().into();
         assert_eq!(created_cbor, cbor_authenticator_transport);
 
-        for transport in AuthenticatorTransport::into_enum_iter() {
+        for transport in all::<AuthenticatorTransport>() {
             let created_cbor: cbor::Value = transport.clone().into();
             let reconstructed = AuthenticatorTransport::try_from(created_cbor).unwrap();
             assert_eq!(transport, reconstructed);
@@ -1689,6 +1745,33 @@ mod test {
         assert_eq!(credential_descriptor, Ok(expected_credential_descriptor));
         let created_cbor: cbor::Value = credential_descriptor.unwrap().into();
         assert_eq!(created_cbor, cbor_credential_descriptor);
+
+        let cbor_unknown_transport_descriptor = cbor_map! {
+            "id" => vec![0x2D, 0x2D, 0x2D, 0x2D],
+            "type" => "public-key",
+            "transports" => cbor_array!["usb", "hybrid", "unknown-transport"],
+        };
+        assert_eq!(
+            PublicKeyCredentialDescriptor::try_from(cbor_unknown_transport_descriptor),
+            Ok(PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: vec![0x2D, 0x2D, 0x2D, 0x2D],
+                transports: Some(vec![
+                    AuthenticatorTransport::Usb,
+                    AuthenticatorTransport::Hybrid,
+                ]),
+            })
+        );
+
+        let cbor_invalid_transport_descriptor = cbor_map! {
+            "id" => vec![0x2D, 0x2D, 0x2D, 0x2D],
+            "type" => "public-key",
+            "transports" => cbor_array![123],
+        };
+        assert_eq!(
+            PublicKeyCredentialDescriptor::try_from(cbor_invalid_transport_descriptor),
+            Err(CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
     }
 
     #[test]
@@ -2052,7 +2135,7 @@ mod test {
         let created_cbor: cbor::Value = sub_command.unwrap().into();
         assert_eq!(created_cbor, cbor_sub_command);
 
-        for command in ClientPinSubCommand::into_enum_iter() {
+        for command in all::<ClientPinSubCommand>() {
             let created_cbor: cbor::Value = command.clone().into();
             let reconstructed = ClientPinSubCommand::try_from(created_cbor).unwrap();
             assert_eq!(command, reconstructed);
@@ -2068,7 +2151,7 @@ mod test {
         let created_cbor: cbor::Value = sub_command.unwrap().into();
         assert_eq!(created_cbor, cbor_sub_command);
 
-        for command in ConfigSubCommand::into_enum_iter() {
+        for command in all::<ConfigSubCommand>() {
             let created_cbor: cbor::Value = command.into();
             let reconstructed = ConfigSubCommand::try_from(created_cbor).unwrap();
             assert_eq!(command, reconstructed);
@@ -2090,6 +2173,46 @@ mod test {
         assert_eq!(cbor::Value::from(params.clone()), cbor_params);
         let reconstructed_params = SetMinPinLengthParams::try_from(cbor_params);
         assert_eq!(reconstructed_params, Ok(params));
+    }
+
+    #[test]
+    fn test_from_set_min_pin_length_params_empty_rp_id() {
+        let cbor_params = cbor_map! {
+            0x01 => 6,
+            0x02 => cbor_array!(""),
+            0x03 => true,
+        };
+        assert_eq!(
+            SetMinPinLengthParams::try_from(cbor_params),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER),
+        );
+    }
+
+    #[test]
+    fn test_from_set_min_pin_length_params_rp_id_too_long() {
+        let cbor_params = cbor_map! {
+            0x01 => 6,
+            0x02 => cbor_array!("r".repeat(MAX_RP_ID_LENGTH + 1)),
+            0x03 => true,
+        };
+        assert_eq!(
+            SetMinPinLengthParams::try_from(cbor_params),
+            Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER),
+        );
+    }
+
+    #[test]
+    fn test_from_set_min_pin_length_params_longest_rp_id() {
+        let params = SetMinPinLengthParams {
+            new_min_pin_length: Some(6),
+            min_pin_length_rp_ids: Some(vec!["r".repeat(MAX_RP_ID_LENGTH)]),
+            force_change_pin: None,
+        };
+        let cbor_params = cbor_map! {
+            0x01 => 6,
+            0x02 => cbor_array!("r".repeat(MAX_RP_ID_LENGTH)),
+        };
+        assert_eq!(SetMinPinLengthParams::try_from(cbor_params), Ok(params));
     }
 
     #[test]
@@ -2138,7 +2261,7 @@ mod test {
         let created_cbor: cbor::Value = sub_command.unwrap().into();
         assert_eq!(created_cbor, cbor_sub_command);
 
-        for command in CredentialManagementSubCommand::into_enum_iter() {
+        for command in all::<CredentialManagementSubCommand>() {
             let created_cbor: cbor::Value = command.into();
             let reconstructed = CredentialManagementSubCommand::try_from(created_cbor).unwrap();
             assert_eq!(command, reconstructed);

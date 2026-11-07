@@ -171,7 +171,8 @@ impl Ctap1Command {
     const CTAP1_CLA: u8 = 0;
     // This byte is used in Register, but only serves backwards compatibility.
     const LEGACY_BYTE: u8 = 0x05;
-    // This byte is hardcoded into the specification of Authenticate.
+    // User presence indicator bytes as defined in Section 5.4 of the U2F specification.
+    const NO_USER_PRESENCE_BYTE: u8 = 0x00;
     const USER_PRESENCE_INDICATOR_BYTE: u8 = 0x01;
 
     // CTAP1/U2F commands
@@ -210,21 +211,14 @@ impl Ctap1Command {
                 application,
                 key_handle,
                 flags,
-            } => {
-                // The order is important due to side effects of checking user presence.
-                if flags == Ctap1Flags::EnforceUpAndSign && !ctap_state.u2f_up_state.consume_up(env)
-                {
-                    return Err(Ctap1StatusCode::SW_COND_USE_NOT_SATISFIED);
-                }
-                Ctap1Command::process_authenticate(
-                    env,
-                    challenge,
-                    application,
-                    key_handle,
-                    flags,
-                    ctap_state,
-                )
-            }
+            } => Ctap1Command::process_authenticate(
+                env,
+                challenge,
+                application,
+                key_handle,
+                flags,
+                ctap_state,
+            ),
 
             // U2F raw message format specification (version 20170411) section 6.3
             U2fCommand::Version => Ok(Vec::<u8>::from(super::U2F_VERSION_STRING)),
@@ -332,15 +326,20 @@ impl Ctap1Command {
         if flags == Ctap1Flags::CheckOnly {
             return Err(Ctap1StatusCode::SW_COND_USE_NOT_SATISFIED);
         }
+        // The order is important due to side effects of checking user presence.
+        if flags == Ctap1Flags::EnforceUpAndSign && !ctap_state.u2f_up_state.consume_up(env) {
+            return Err(Ctap1StatusCode::SW_COND_USE_NOT_SATISFIED);
+        }
         ctap_state
             .increment_global_signature_counter(env)
             .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
+        let user_presence = if flags == Ctap1Flags::EnforceUpAndSign {
+            Ctap1Command::USER_PRESENCE_INDICATOR_BYTE
+        } else {
+            Ctap1Command::NO_USER_PRESENCE_BYTE
+        };
         let mut signature_data = ctap_state
-            .generate_auth_data(
-                env,
-                &application,
-                Ctap1Command::USER_PRESENCE_INDICATOR_BYTE,
-            )
+            .generate_auth_data(env, &application, user_presence)
             .map_err(|_| Ctap1StatusCode::SW_WRONG_DATA)?;
         signature_data.extend(&challenge);
         let private_key = PrivateKey::<E>::from_cbor(credential_source.wrapped_private_key)
@@ -358,6 +357,7 @@ impl Ctap1Command {
 #[cfg(test)]
 mod test {
     use super::super::TOUCH_TIMEOUT_MS;
+    use super::super::U2F_VERSION_STRING;
     use super::super::data_formats::CredentialProtectionPolicy;
     use super::*;
     use crate::api::crypto::sha256::Sha256;
@@ -507,6 +507,29 @@ mod test {
     }
 
     #[test]
+    fn test_process_version() {
+        let mut env = TestEnv::default();
+        env.user_presence()
+            .set(|| panic!("Unexpected user presence check in CTAP1"));
+        let mut ctap_state = CtapState::new(&mut env);
+
+        // U2F VERSION is the only U2F command without command data, so on an
+        // ISO 7816 transport it is sent as a case 2E request: an extended Le
+        // with no Lc.
+        let message = [
+            Ctap1Command::CTAP1_CLA,
+            Ctap1Command::U2F_VERSION,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+        ];
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
+        assert_eq!(response, Ok(Vec::<u8>::from(U2F_VERSION_STRING)));
+    }
+
+    #[test]
     fn test_process_authenticate_check_only() {
         let mut env = TestEnv::default();
         env.user_presence()
@@ -557,9 +580,11 @@ mod test {
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
         assert!(response.is_ok());
 
+        // A 3-byte Le after the command data is not decodable: the 0x00 marker
+        // of the extended Le is only allowed when Lc is absent (#565).
         message.push(0x00);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
-        assert!(response.is_ok());
+        assert_eq!(response, Err(Ctap1StatusCode::SW_WRONG_LENGTH));
 
         message.push(0x00);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
@@ -661,7 +686,7 @@ mod test {
 
         env.clock().advance(TOUCH_TIMEOUT_MS);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
-        assert_eq!(response[0], 0x01);
+        assert_eq!(response[0], 0x00);
         let global_signature_counter = env.persist().global_signature_counter().unwrap();
         check_signature_counter(
             &mut env,
@@ -682,23 +707,29 @@ mod test {
             .set(|| panic!("Unexpected user presence check in CTAP1"));
         let mut ctap_state = CtapState::new(&mut env);
 
+        // An invalid key handle should be rejected without requesting user presence.
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
+        assert_eq!(response, Err(Ctap1StatusCode::SW_WRONG_DATA));
+        assert!(!ctap_state.u2f_up_state.is_up_needed(&mut env));
+
+        // If user presence was already granted, an invalid key handle should not consume it.
         ctap_state.u2f_up_state.consume_up(&mut env);
         ctap_state.u2f_up_state.grant_up(&mut env);
         let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
         assert_eq!(response, Err(Ctap1StatusCode::SW_WRONG_DATA));
+        assert!(ctap_state.u2f_up_state.consume_up(&mut env));
     }
 
     #[test]
     fn test_process_authenticate_without_up() {
-        let application = [0x0A; 32];
-        let key_handle = vec![0x00; CBOR_CREDENTIAL_ID_SIZE];
-        let message =
-            create_authenticate_message(&application, Ctap1Flags::EnforceUpAndSign, &key_handle);
-
         let mut env = TestEnv::default();
         env.user_presence()
             .set(|| panic!("Unexpected user presence check in CTAP1"));
         let mut ctap_state = CtapState::new(&mut env);
+
+        let (key_handle, application) = create_wrapped_credential(&mut env);
+        let message =
+            create_authenticate_message(&application, Ctap1Flags::EnforceUpAndSign, &key_handle);
 
         ctap_state.u2f_up_state.consume_up(&mut env);
         ctap_state.u2f_up_state.grant_up(&mut env);

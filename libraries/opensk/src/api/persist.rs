@@ -30,7 +30,7 @@ use alloc::vec::Vec;
 use core::cmp;
 use core::convert::TryFrom;
 #[cfg(test)]
-use enum_iterator::IntoEnumIterator;
+use enum_iterator::{Sequence, all};
 use sk_cbor as cbor;
 use sk_cbor::destructure_cbor_map;
 
@@ -312,21 +312,18 @@ pub trait Persist {
         }
         let mut result = Vec::with_capacity(byte_count);
         for key in keys::LARGE_BLOB_SHARDS {
-            if offset >= VALUE_LENGTH {
-                offset = offset.saturating_sub(VALUE_LENGTH);
-                continue;
-            }
-            let end = offset.saturating_add(byte_count - result.len());
-            let end = cmp::min(end, VALUE_LENGTH);
             let value = self.find(key)?.unwrap_or(Vec::new());
             if key == keys::LARGE_BLOB_SHARDS.start && value.is_empty() {
                 return Ok(None);
             }
-            let end = cmp::min(end, value.len());
-            if end < offset {
-                return Ok(Some(Cow::from(result)));
+            if offset < value.len() {
+                let end = offset.saturating_add(byte_count - result.len());
+                let end = cmp::min(end, value.len());
+                result.extend(&value[offset..end]);
             }
-            result.extend(&value[offset..end]);
+            if result.len() == byte_count || value.len() < VALUE_LENGTH {
+                break;
+            }
             offset = offset.saturating_sub(VALUE_LENGTH);
         }
         Ok(Some(Cow::from(result)))
@@ -334,7 +331,9 @@ pub trait Persist {
 
     /// Sets a byte vector as the serialized large blobs array.
     fn commit_large_blob_array(&mut self, buffer: &LargeBlobBuffer) -> CtapResult<()> {
-        debug_assert!(buffer.len() <= keys::LARGE_BLOB_SHARDS.len() * VALUE_LENGTH);
+        if buffer.len() > MAX_LARGE_BLOB_ARRAY_SIZE {
+            return Err(Ctap2StatusCode::CTAP2_ERR_LARGE_BLOB_STORAGE_FULL);
+        }
         let mut offset = 0;
         for key in keys::LARGE_BLOB_SHARDS {
             let cur_len = cmp::min(buffer.len().saturating_sub(offset), VALUE_LENGTH);
@@ -500,7 +499,7 @@ pub trait Persist {
                 let cbor_value = cbor_read(&data)
                     .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                 let template_info = TemplateInfo::try_from(cbor_value)?;
-                if &template_info.template_id == template_id {
+                if template_info.template_id == template_id {
                     return Ok(template_info.template_friendly_name);
                 }
             }
@@ -617,9 +616,13 @@ pub trait Persist {
 
 const VALUE_LENGTH: usize = 1023;
 
+/// Maximum length of the serialized large blobs array that the shards in `keys` can hold.
+pub const MAX_LARGE_BLOB_ARRAY_SIZE: usize =
+    VALUE_LENGTH * (keys::LARGE_BLOB_SHARDS.end - keys::LARGE_BLOB_SHARDS.start);
+
 /// Identifies an attestation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(IntoEnumIterator))]
+#[cfg_attr(test, derive(Sequence))]
 pub enum AttestationId {
     Batch = 0x01,
     Enterprise = 0x02,
@@ -668,25 +671,38 @@ impl TryFrom<cbor::Value> for Attestation {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::api::customization::Customization;
     use crate::api::rng::Rng;
     use crate::env::Env;
     use crate::env::test::TestEnv;
     use sk_cbor::cbor_map;
 
     #[test]
-    fn test_max_large_blob_array_size() {
-        let env = TestEnv::default();
+    fn test_commit_large_blob_array_too_large() {
+        let mut env = TestEnv::default();
+        let persist = env.persist();
 
-        assert!(
-            env.customization().max_large_blob_array_size()
-                <= VALUE_LENGTH * keys::LARGE_BLOB_SHARDS.len()
+        let mut oversized: Vec<u8> = (0..(MAX_LARGE_BLOB_ARRAY_SIZE + 1))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        assert_eq!(
+            persist.commit_large_blob_array(&oversized),
+            Err(Ctap2StatusCode::CTAP2_ERR_LARGE_BLOB_STORAGE_FULL)
+        );
+        // The rejected array is not partially committed.
+        assert_eq!(persist.get_large_blob(0, oversized.len(), None), Ok(None));
+
+        // Shrinking the array to the shard capacity makes it committable.
+        oversized.pop();
+        persist.commit_large_blob_array(&oversized).unwrap();
+        assert_eq!(
+            persist.get_large_blob(0, oversized.len(), None),
+            Ok(Some(Cow::from(&oversized[..])))
         );
     }
 
     #[test]
     fn test_from_into_attestation_id() {
-        for id in AttestationId::into_enum_iter() {
+        for id in all::<AttestationId>() {
             assert_eq!(id, AttestationId::try_from(id as u8).unwrap());
         }
         assert_eq!(
@@ -709,6 +725,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(feature = "config_command")]
     fn test_force_pin_change() {
         let mut env = TestEnv::default();
         let persist = env.persist();
@@ -728,6 +745,7 @@ mod test {
 
         // Pin hash is initially not set.
         assert!(persist.pin_hash().unwrap().is_none());
+        #[cfg(feature = "config_command")]
         assert!(persist.pin_code_point_length().unwrap().is_none());
 
         // Setting the pin sets the pin hash.
@@ -738,14 +756,17 @@ mod test {
         let pin_length_2 = 63;
         assert_eq!(persist.set_pin(&pin_hash_1, pin_length_1), Ok(()));
         assert_eq!(persist.pin_hash().unwrap(), Some(pin_hash_1));
+        #[cfg(feature = "config_command")]
         assert_eq!(persist.pin_code_point_length().unwrap(), Some(pin_length_1));
         assert_eq!(persist.set_pin(&pin_hash_2, pin_length_2), Ok(()));
         assert_eq!(persist.pin_hash().unwrap(), Some(pin_hash_2));
+        #[cfg(feature = "config_command")]
         assert_eq!(persist.pin_code_point_length().unwrap(), Some(pin_length_2));
 
         // Resetting the storage resets the pin hash.
         assert_eq!(persist.reset(), Ok(()));
         assert!(persist.pin_hash().unwrap().is_none());
+        #[cfg(feature = "config_command")]
         assert!(persist.pin_code_point_length().unwrap().is_none());
     }
 
@@ -902,5 +923,38 @@ mod test {
         let test_aaguid = [1; AAGUID_LENGTH];
         assert_eq!(persist.set_aaguid(&test_aaguid), Ok(()));
         assert_eq!(persist.aaguid(), Ok(test_aaguid));
+    }
+
+    #[test]
+    fn test_get_large_blob_shards() {
+        let mut env = TestEnv::default();
+        let persist = env.persist();
+
+        assert_eq!(persist.get_large_blob(0, 10, None), Ok(None));
+        assert_eq!(persist.get_large_blob(VALUE_LENGTH, 10, None), Ok(None));
+
+        let blob: Vec<u8> = (0..(VALUE_LENGTH + 100)).map(|i| (i % 251) as u8).collect();
+        assert_eq!(persist.commit_large_blob_array(&blob), Ok(()));
+        assert_eq!(
+            persist
+                .get_large_blob(VALUE_LENGTH - 10, 30, None)
+                .unwrap()
+                .as_deref(),
+            Some(&blob[(VALUE_LENGTH - 10)..(VALUE_LENGTH + 20)])
+        );
+        assert_eq!(
+            persist
+                .get_large_blob(VALUE_LENGTH + 50, 100, None)
+                .unwrap()
+                .as_deref(),
+            Some(&blob[(VALUE_LENGTH + 50)..])
+        );
+        assert_eq!(
+            persist
+                .get_large_blob(VALUE_LENGTH + 200, 10, None)
+                .unwrap()
+                .as_deref(),
+            Some(&[][..])
+        );
     }
 }
