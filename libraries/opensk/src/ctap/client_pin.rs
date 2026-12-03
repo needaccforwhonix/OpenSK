@@ -17,13 +17,13 @@ use super::data_formats::{
     ClientPinSubCommand, CoseKey, GetAssertionHmacSecretInput, PinUvAuthProtocol, ok_or_missing,
 };
 #[cfg(feature = "fingerprint")]
-use super::fingerprint::perform_built_in_uv;
+use super::fingerprint::{perform_built_in_uv, uv_retries};
 use super::pin_protocol::{PinProtocol, SharedSecret, verify_pin_uv_auth_token};
 use super::response::{AuthenticatorClientPinResponse, ResponseData};
 use super::secret::Secret;
 use super::status_code::{Ctap2StatusCode, CtapResult};
 use super::token_state::PinUvAuthTokenState;
-use super::{Channel, storage};
+use super::{Channel, cbor_read, cbor_write, min_pin_length};
 #[cfg(test)]
 use crate::api::crypto::ecdh::SecretKey as _;
 use crate::api::crypto::hmac256::Hmac256;
@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use arrayref::array_ref;
 #[cfg(test)]
 use enum_iterator::{Sequence, all};
-use subtle::ConstantTimeEq;
+use sk_cbor as cbor;
 
 /// The prefix length of the PIN hash that is stored and compared.
 ///
@@ -84,6 +84,14 @@ fn decrypt_pin<E: Env>(
     Ok(result)
 }
 
+/// Returns the number of remaining PIN retries.
+pub fn pin_retries(env: &mut impl Env) -> CtapResult<u8> {
+    Ok(env
+        .customization()
+        .max_pin_retries()
+        .saturating_sub(env.persist().pin_fails()?))
+}
+
 /// Stores a hash prefix of the new PIN in the persistent storage, if correct.
 ///
 /// The new PIN is passed encrypted, so it is first decrypted and stripped from
@@ -95,7 +103,7 @@ fn check_and_store_new_pin<E: Env>(
     new_pin_enc: Vec<u8>,
 ) -> CtapResult<()> {
     let pin = decrypt_pin(shared_secret, new_pin_enc)?;
-    let min_pin_length = storage::min_pin_length(env)? as usize;
+    let min_pin_length = min_pin_length(env)? as usize;
     let pin_length = str::from_utf8(&pin).unwrap_or("").chars().count();
     if pin_length < min_pin_length || pin.len() == PIN_PADDED_LENGTH {
         return Err(Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION);
@@ -104,17 +112,13 @@ fn check_and_store_new_pin<E: Env>(
     Sha::<E>::digest_mut(&pin, &mut pin_hash);
     let new_pin_hash = array_ref![pin_hash, 0, PIN_AUTH_LENGTH];
     if env.persist().has_force_pin_change()?
-        && let Some(old_pin_hash) = env.persist().pin_hash()?
+        && env.key_store().has_pin()?
+        && env.key_store().verify_pin_hash(new_pin_hash)?
     {
-        let old_pin_hash = env.key_store().decrypt_pin_hash(&old_pin_hash)?;
-        if bool::from(old_pin_hash.ct_eq(new_pin_hash)) {
-            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION);
-        }
+        return Err(Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION);
     }
-    let pin_hash = env.key_store().encrypt_pin_hash(new_pin_hash)?;
     // The PIN length is always < PIN_PADDED_LENGTH < 256.
-    env.persist()
-        .set_pin(array_ref!(pin_hash, 0, PIN_AUTH_LENGTH), pin_length as u8)?;
+    env.key_store().store_pin(new_pin_hash, pin_length as u8)?;
     Ok(())
 }
 
@@ -206,36 +210,40 @@ impl<E: Env> ClientPin<E> {
         shared_secret: &SharedSecret<E>,
         pin_hash_enc: Vec<u8>,
     ) -> CtapResult<()> {
-        match env.persist().pin_hash()? {
-            Some(pin_hash) => {
-                if self.consecutive_pin_mismatches >= 3 {
-                    return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED);
-                }
-                storage::decr_pin_retries(env)?;
-                let pin_hash = env.key_store().decrypt_pin_hash(&pin_hash)?;
-                let is_valid = shared_secret
-                    .decrypt(&pin_hash_enc)
-                    .is_ok_and(|pin_hash_dec| bool::from(pin_hash.ct_eq(&pin_hash_dec)));
-
-                if !is_valid {
-                    self.get_mut_pin_protocol(pin_uv_auth_protocol)
-                        .regenerate(env);
-                    if storage::pin_retries(env)? == 0 {
-                        return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
-                    }
-                    self.consecutive_pin_mismatches += 1;
-                    if self.consecutive_pin_mismatches >= 3 {
-                        return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED);
-                    }
-                    return Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID);
-                }
-            }
+        if !env.key_store().has_pin()? {
             // This status code is not explicitly mentioned in the specification.
-            None => return Err(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED),
+            return Err(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED);
         }
-        storage::reset_pin_retries(env)?;
+        if self.consecutive_pin_mismatches >= 3 {
+            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED);
+        }
+        env.persist().decr_pin_retries()?;
+        let is_valid = match shared_secret.decrypt(&pin_hash_enc) {
+            Ok(candidate) => match <&[u8; PIN_AUTH_LENGTH]>::try_from(&*candidate) {
+                Ok(candidate) => env.key_store().verify_pin_hash(candidate)?,
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+
+        if !is_valid {
+            self.get_mut_pin_protocol(pin_uv_auth_protocol)
+                .regenerate(env);
+            if pin_retries(env)? == 0 {
+                return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
+            }
+            self.consecutive_pin_mismatches += 1;
+            if self.consecutive_pin_mismatches >= 3 {
+                return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_BLOCKED);
+            }
+            return Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID);
+        }
+        env.persist().reset_pin_retries()?;
         #[cfg(feature = "fingerprint")]
-        storage::reset_uv_retries(env)?;
+        {
+            env.persist().reset_uv_retries()?;
+            env.persist().reset_uv_count_since_last_pin_entry()?;
+        }
         self.consecutive_pin_mismatches = 0;
         Ok(())
     }
@@ -244,7 +252,7 @@ impl<E: Env> ClientPin<E> {
         Ok(AuthenticatorClientPinResponse {
             key_agreement: None,
             pin_uv_auth_token: None,
-            retries: Some(storage::pin_retries(env)? as u64),
+            retries: Some(pin_retries(env)? as u64),
             power_cycle_state: Some(self.consecutive_pin_mismatches >= 3),
             uv_retries: None,
         })
@@ -283,14 +291,14 @@ impl<E: Env> ClientPin<E> {
         let pin_uv_auth_param = ok_or_missing(pin_uv_auth_param)?;
         let new_pin_enc = ok_or_missing(new_pin_enc)?;
 
-        if env.persist().pin_hash()?.is_some() {
+        if env.key_store().has_pin()? {
             return Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID);
         }
         let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
         shared_secret.verify(&new_pin_enc, &pin_uv_auth_param)?;
 
         check_and_store_new_pin(env, &shared_secret, new_pin_enc)?;
-        storage::reset_pin_retries(env)?;
+        env.persist().reset_pin_retries()?;
         Ok(())
     }
 
@@ -312,7 +320,7 @@ impl<E: Env> ClientPin<E> {
         let new_pin_enc = ok_or_missing(new_pin_enc)?;
         let pin_hash_enc = ok_or_missing(pin_hash_enc)?;
 
-        if storage::pin_retries(env)? == 0 {
+        if pin_retries(env)? == 0 {
             return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
         }
         let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
@@ -345,7 +353,7 @@ impl<E: Env> ClientPin<E> {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
         }
 
-        if storage::pin_retries(env)? == 0 {
+        if pin_retries(env)? == 0 {
             return Err(Ctap2StatusCode::CTAP2_ERR_PIN_BLOCKED);
         }
         let shared_secret = self.get_shared_secret(pin_uv_auth_protocol, key_agreement)?;
@@ -457,7 +465,7 @@ impl<E: Env> ClientPin<E> {
             pin_uv_auth_token: None,
             retries: None,
             power_cycle_state: None,
-            uv_retries: Some(storage::uv_retries(env)? as u64),
+            uv_retries: Some(uv_retries(env)? as u64),
         })
     }
 
@@ -565,6 +573,34 @@ impl<E: Env> ClientPin<E> {
             pin_uv_auth_param,
             pin_uv_auth_protocol,
         )
+    }
+
+    /// Verifies the pinUvAuthParam over `message || subCommandParams`.
+    ///
+    /// The platform authenticates the subCommandParams as it sent them. Parsing ignores entries
+    /// we don't know, like unknown map keys or transports, so this check runs on the received
+    /// CBOR value before it is parsed. Received CBOR is canonical, so encoding the value again
+    /// yields the received bytes.
+    ///
+    /// The value is moved into the message and decoded from it again after the check, to avoid
+    /// holding a second copy. Returns the subCommandParams for parsing.
+    pub fn verify_pin_uv_auth_token_with_params(
+        &self,
+        env: &E,
+        mut message: Vec<u8>,
+        sub_command_params: Option<cbor::Value>,
+        pin_uv_auth_param: &[u8],
+        pin_uv_auth_protocol: PinUvAuthProtocol,
+    ) -> CtapResult<Option<cbor::Value>> {
+        let params_start = message.len();
+        if let Some(sub_command_params) = sub_command_params {
+            cbor_write(sub_command_params, &mut message)?;
+        }
+        self.verify_pin_uv_auth_token(env, &message, pin_uv_auth_param, pin_uv_auth_protocol)?;
+        if message.len() == params_start {
+            return Ok(None);
+        }
+        cbor_read(&message[params_start..]).map(Some)
     }
 
     /// Resets the pinUvAuthToken for all protocols and stops using it.
@@ -955,6 +991,54 @@ mod test {
         test_helper_verify_pin_hash_enc(PinUvAuthProtocol::V2);
     }
 
+    #[test]
+    #[cfg(feature = "fingerprint")]
+    fn test_verify_pin_hash_enc_resets_uv_count() {
+        let mut env = TestEnv::default();
+        let mut client_pin = ClientPin::<TestEnv>::new(&mut env);
+        let pin_protocol = client_pin.get_pin_protocol(PinUvAuthProtocol::V2);
+        let shared_secret = pin_protocol
+            .decapsulate(pin_protocol.get_public_key(), PinUvAuthProtocol::V2)
+            .unwrap();
+        let pin_hash = [0x11; PIN_AUTH_LENGTH];
+
+        env.persist().incr_uv_count_since_last_pin_entry().unwrap();
+        env.persist().set_pin(&pin_hash, 4).unwrap();
+        assert_eq!(env.persist().uv_count_since_last_pin_entry(), Ok(1));
+
+        assert_eq!(
+            client_pin.verify_pin_hash_enc(
+                &mut env,
+                PinUvAuthProtocol::V2,
+                &shared_secret,
+                vec![0xEE; 16]
+            ),
+            Err(Ctap2StatusCode::CTAP2_ERR_PIN_INVALID)
+        );
+        assert_eq!(env.persist().uv_count_since_last_pin_entry(), Ok(1));
+
+        let shared_secret = client_pin
+            .get_pin_protocol(PinUvAuthProtocol::V2)
+            .decapsulate(
+                client_pin
+                    .get_pin_protocol(PinUvAuthProtocol::V2)
+                    .get_public_key(),
+                PinUvAuthProtocol::V2,
+            )
+            .unwrap();
+        let pin_hash_enc = shared_secret.encrypt(&mut env, &pin_hash).unwrap();
+        assert_eq!(
+            client_pin.verify_pin_hash_enc(
+                &mut env,
+                PinUvAuthProtocol::V2,
+                &shared_secret,
+                pin_hash_enc
+            ),
+            Ok(())
+        );
+        assert_eq!(env.persist().uv_count_since_last_pin_entry(), Ok(0));
+    }
+
     fn test_helper_process_get_pin_retries(pin_uv_auth_protocol: PinUvAuthProtocol) {
         let (mut client_pin, params) = create_client_pin_and_parameters(
             pin_uv_auth_protocol,
@@ -964,7 +1048,7 @@ mod test {
         let expected_response = Some(AuthenticatorClientPinResponse {
             key_agreement: None,
             pin_uv_auth_token: None,
-            retries: Some(storage::pin_retries(&mut env).unwrap() as u64),
+            retries: Some(pin_retries(&mut env).unwrap() as u64),
             power_cycle_state: Some(false),
             uv_retries: None,
         });
@@ -977,7 +1061,7 @@ mod test {
         let expected_response = Some(AuthenticatorClientPinResponse {
             key_agreement: None,
             pin_uv_auth_token: None,
-            retries: Some(storage::pin_retries(&mut env).unwrap() as u64),
+            retries: Some(pin_retries(&mut env).unwrap() as u64),
             power_cycle_state: Some(true),
             uv_retries: None,
         });
@@ -1089,8 +1173,8 @@ mod test {
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
         );
 
-        while storage::pin_retries(&mut env).unwrap() > 0 {
-            storage::decr_pin_retries(&mut env).unwrap();
+        while pin_retries(&mut env).unwrap() > 0 {
+            env.persist().decr_pin_retries().unwrap();
         }
         assert_eq!(
             client_pin.process_command(&mut env, params, DUMMY_CHANNEL),
@@ -1351,7 +1435,7 @@ mod test {
             pin_uv_auth_token: None,
             retries: None,
             power_cycle_state: None,
-            uv_retries: Some(storage::uv_retries(&mut env).unwrap() as u64),
+            uv_retries: Some(uv_retries(&mut env).unwrap() as u64),
         });
         assert_eq!(
             client_pin.process_command(&mut env, params.clone(), DUMMY_CHANNEL),
@@ -2100,6 +2184,30 @@ mod test {
         assert_eq!(
             client_pin.check_user_verified_flag(),
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
+        );
+    }
+
+    #[test]
+    fn test_pin_retries() {
+        let mut env = TestEnv::default();
+
+        assert_eq!(
+            pin_retries(&mut env),
+            Ok(env.customization().max_pin_retries())
+        );
+
+        for retries in (0..env.customization().max_pin_retries()).rev() {
+            env.persist().decr_pin_retries().unwrap();
+            assert_eq!(pin_retries(&mut env), Ok(retries));
+        }
+
+        env.persist().decr_pin_retries().unwrap();
+        assert_eq!(pin_retries(&mut env), Ok(0));
+
+        env.persist().reset_pin_retries().unwrap();
+        assert_eq!(
+            pin_retries(&mut env),
+            Ok(env.customization().max_pin_retries())
         );
     }
 }

@@ -19,6 +19,7 @@ use crate::api::persist::Persist;
 use crate::ctap::crypto_wrapper::{aes256_cbc_decrypt, aes256_cbc_encrypt};
 use crate::ctap::data_formats::CredentialProtectionPolicy;
 use crate::ctap::secret::Secret;
+use crate::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use crate::ctap::{cbor_read, cbor_write};
 use crate::env::{AesKey, Env, Hmac};
 use alloc::vec::Vec;
@@ -26,6 +27,7 @@ use core::convert::{TryFrom, TryInto};
 use rand_core::Rng as _;
 use sk_cbor as cbor;
 use sk_cbor::{cbor_map_options, destructure_cbor_map};
+use subtle::ConstantTimeEq;
 
 // CBOR credential IDs consist of
 // - 1   byte : version number
@@ -97,11 +99,14 @@ pub trait KeyStore {
     /// Returns the key for the CredRandom feature.
     fn cred_random(&mut self, has_uv: bool) -> Result<Secret<[u8; 32]>, Error>;
 
-    /// Encrypts a PIN hash.
-    fn encrypt_pin_hash(&mut self, plain: &[u8; 16]) -> Result<[u8; 16], Error>;
+    /// Returns whether a PIN is set.
+    fn has_pin(&mut self) -> CtapResult<bool>;
 
-    /// Decrypts a PIN hash.
-    fn decrypt_pin_hash(&mut self, cipher: &[u8; 16]) -> Result<Secret<[u8; 16]>, Error>;
+    /// Checks whether a candidate PIN hash matches the stored PIN hash.
+    fn verify_pin_hash(&mut self, candidate: &[u8; 16]) -> CtapResult<bool>;
+
+    /// Stores a new PIN hash and its length in Unicode code points.
+    fn store_pin(&mut self, pin_hash: &[u8; 16], code_point_length: u8) -> CtapResult<()>;
 
     /// Resets the key store.
     fn reset(&mut self) -> Result<(), Error>;
@@ -206,12 +211,20 @@ impl<T: Helper> KeyStore for T {
         Ok(get_master_keys(self)?.cred_random[has_uv as usize].clone())
     }
 
-    fn encrypt_pin_hash(&mut self, plain: &[u8; 16]) -> Result<[u8; 16], Error> {
-        Ok(*plain)
+    fn has_pin(&mut self) -> CtapResult<bool> {
+        Ok(self.persist().pin_hash()?.is_some())
     }
 
-    fn decrypt_pin_hash(&mut self, cipher: &[u8; 16]) -> Result<Secret<[u8; 16]>, Error> {
-        Ok(Secret::from_exposed_secret(*cipher))
+    fn verify_pin_hash(&mut self, candidate: &[u8; 16]) -> CtapResult<bool> {
+        let stored = self
+            .persist()
+            .pin_hash()?
+            .ok_or(Ctap2StatusCode::CTAP2_ERR_PUAT_REQUIRED)?;
+        Ok(bool::from(stored.ct_eq(candidate)))
+    }
+
+    fn store_pin(&mut self, pin_hash: &[u8; 16], code_point_length: u8) -> CtapResult<()> {
+        self.persist().set_pin(pin_hash, code_point_length)
     }
 
     fn reset(&mut self) -> Result<(), Error> {
@@ -350,7 +363,7 @@ mod test {
         env: &mut TestEnv,
         signature_algorithm: SignatureAlgorithm,
     ) -> CredentialSource {
-        let private_key = PrivateKey::new(env, signature_algorithm);
+        let private_key = PrivateKey::new(env, signature_algorithm).unwrap();
         CredentialSource {
             wrapped_private_key: private_key.to_cbor(),
             rp_id_hash: [0x55; 32],
@@ -387,15 +400,23 @@ mod test {
     }
 
     #[test]
-    fn test_pin_hash_encrypt_decrypt() {
+    fn test_pin_storage_and_verification() {
         let mut env = TestEnv::default();
         let key_store = env.key_store();
-        assert_eq!(KeyStore::init(key_store), Ok(()));
-
-        let pin_hash = [0x55; 16];
-        let encrypted = key_store.encrypt_pin_hash(&pin_hash).unwrap();
-        let decrypted = key_store.decrypt_pin_hash(&encrypted).unwrap();
-        assert_eq!(pin_hash, *decrypted);
+        assert_eq!(key_store.has_pin(), Ok(false));
+        key_store.store_pin(&[1; 16], 4).unwrap();
+        assert_eq!(key_store.has_pin(), Ok(true));
+        assert_eq!(key_store.verify_pin_hash(&[1; 16]), Ok(true));
+        for index in 0..16 {
+            let mut candidate = [1; 16];
+            candidate[index] ^= 1;
+            assert_eq!(key_store.verify_pin_hash(&candidate), Ok(false));
+        }
+        key_store.store_pin(&[2; 16], 6).unwrap();
+        assert_eq!(key_store.verify_pin_hash(&[1; 16]), Ok(false));
+        assert_eq!(key_store.verify_pin_hash(&[2; 16]), Ok(true));
+        crate::ctap::reset(&mut env).unwrap();
+        assert_eq!(env.key_store().has_pin(), Ok(false));
     }
 
     fn test_wrap_unwrap_credential(signature_algorithm: SignatureAlgorithm) {

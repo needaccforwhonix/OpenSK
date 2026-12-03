@@ -98,12 +98,25 @@ pub struct TestUserPresence {
 }
 
 #[cfg(feature = "fingerprint")]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TestFingerprint {
     // TODO more complete fake
     template_ids: Vec<Vec<u8>>,
     template_counter: usize,
     progress: Option<usize>,
+    check: fn() -> Result<(), FingerprintCheckError>,
+}
+
+#[cfg(feature = "fingerprint")]
+impl Default for TestFingerprint {
+    fn default() -> Self {
+        TestFingerprint {
+            template_ids: Vec::new(),
+            template_counter: 0,
+            progress: None,
+            check: || Ok(()),
+        }
+    }
 }
 
 pub struct TestWrite;
@@ -188,6 +201,27 @@ impl Default for TestEnv {
 }
 
 impl TestEnv {
+    /// Makes software signing key generation fail on the current thread, across
+    /// all environments. Other threads are unaffected. Call with false to reset.
+    #[cfg(test)]
+    pub(crate) fn fail_key_generation(&mut self, fail: bool) {
+        crate::api::crypto::software_crypto::FAIL_KEY_GENERATION.set(fail);
+    }
+
+    /// Makes software signing fail on the current thread, across all environments.
+    /// Other threads are unaffected. Call with false to reset.
+    #[cfg(test)]
+    pub(crate) fn fail_signing(&mut self, fail: bool) {
+        crate::api::crypto::software_crypto::FAIL_SIGNING.set(fail);
+    }
+
+    /// Makes software ECDH key agreement fail on the current thread, across all
+    /// environments. Other threads are unaffected. Call with false to reset.
+    #[cfg(test)]
+    pub(crate) fn fail_diffie_hellman(&mut self, fail: bool) {
+        crate::api::crypto::software_crypto::FAIL_DIFFIE_HELLMAN.set(fail);
+    }
+
     pub fn customization_mut(&mut self) -> &mut TestCustomization {
         &mut self.customization
     }
@@ -220,6 +254,14 @@ impl TestEnv {
 impl TestUserPresence {
     pub fn set(&mut self, check: impl Fn() -> UserPresenceResult + 'static) {
         self.check = Box::new(check);
+    }
+}
+
+#[cfg(feature = "fingerprint")]
+impl TestFingerprint {
+    /// Overrides the result of `check_fingerprint` when templates are enrolled.
+    pub fn set_check(&mut self, check: fn() -> Result<(), FingerprintCheckError>) {
+        self.check = check;
     }
 }
 
@@ -283,7 +325,7 @@ impl Fingerprint for TestFingerprint {
         if self.template_ids.is_empty() {
             return Err(FingerprintCheckError::NoMatch);
         }
-        Ok(())
+        (self.check)()
     }
 
     fn check_fingerprint_complete(&mut self) -> CtapResult<()> {
